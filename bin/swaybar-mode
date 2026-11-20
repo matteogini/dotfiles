@@ -1,12 +1,27 @@
 #!/bin/bash
-# Toggle between standard and minimal swaybar modes.
+# Switch the swaybar between its three modes.
 #
-#   swaybar-mode standard | minimal | toggle | status
+#   swaybar-mode standard | minimal | trader | toggle | status
 #
-# The flag lives under ~/.config so the choice survives a reboot.
-# status prints "minimal" or "standard" -- the ags control center renders that directly.
+#   standard -- agents, stats, battery and clock
+#   minimal  -- battery and clock only
+#   trader   -- standard plus the QUOTES tickers from sway/status.sh
+#
+# toggle cycles standard -> minimal -> trader -> standard.
+# The mode lives under ~/.config so the choice survives a reboot; no file, or
+# anything unknown in it, means standard. status prints the mode name -- the
+# ags control center renders that directly.
 
-FLAG="${XDG_CONFIG_HOME:-$HOME/.config}/swaybar-minimal"
+MODE_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/swaybar-mode"
+
+current() {
+  local m=""
+  [ -r "$MODE_FILE" ] && read -r m < "$MODE_FILE"
+  case $m in
+    minimal|trader) echo "$m" ;;
+    *)              echo standard ;;
+  esac
+}
 
 nudge() {
   local bp
@@ -15,11 +30,20 @@ nudge() {
   return 0
 }
 
+set_mode() {
+  printf '%s\n' "$1" > "$MODE_FILE"
+  nudge
+}
+
 case ${1:-status} in
-  standard) rm -f "$FLAG"; nudge ;;
-  minimal)  : > "$FLAG"; nudge ;;
-  toggle)   if [ -e "$FLAG" ]; then rm -f "$FLAG"; else : > "$FLAG"; fi; nudge ;;
-  status)   if [ -e "$FLAG" ]; then echo "minimal"; else echo "standard"; fi ;;
-  *)        echo "usage: swaybar-mode standard|minimal|toggle|status" >&2; exit 2 ;;
+  standard|minimal|trader) set_mode "$1" ;;
+  toggle)
+    case $(current) in
+      standard) set_mode minimal ;;
+      minimal)  set_mode trader ;;
+      *)        set_mode standard ;;
+    esac ;;
+  status) current ;;
+  *) echo "usage: swaybar-mode standard|minimal|trader|toggle|status" >&2; exit 2 ;;
 esac
 exit 0

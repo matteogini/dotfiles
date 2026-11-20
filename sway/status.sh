@@ -1,7 +1,8 @@
 #!/bin/bash
 # swaybar status line, JSON protocol -- see swaybar-protocol(7).
 #
-# Right side: the same clock / gpu / temp / power / battery text as before.
+# Right side: gpu / temp / fans / power / battery, then the clock at the far
+# right.
 # Left of it: one block per live Claude Code session, fed by the state files
 # that ~/.claude/hooks/agent-state.sh writes. Those hooks send SIGUSR1 here,
 # so agent state redraws instantly while the battery is still only sampled
@@ -13,15 +14,27 @@
 #
 # Left click on the clock / stats block opens the `mon` monitor, or closes
 # it if it is already open.
+#
+# Left of the stats: one "[BTC $62,828 -0.4%]" block per Yahoo Finance symbol
+# in QUOTES. Stocks show the change since the previous close, crypto since
+# 00:00 UTC. A rise shows in green. Left click refetches that quote. Dimmed
+# when its last good fetch is older than QUOTE_STALE (offline, API down).
+# Shown, and fetched, only in trader mode (swaybar-mode trader).
 
 STATE_DIR="${XDG_RUNTIME_DIR:-/tmp}/claude-agents"
 INDICATOR_OFF="${XDG_CONFIG_HOME:-$HOME/.config}/agent-indicator.off"
-MINIMAL_FLAG="${XDG_CONFIG_HOME:-$HOME/.config}/swaybar-minimal"
+MODE_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/swaybar-mode"  # see swaybar-mode
 PIDFILE="${XDG_RUNTIME_DIR:-/tmp}/swaystatus.pid"
 SAMPLE=60      # seconds between battery samples
 RETRY=2        # resample interval inside the fast window below
 FAST=30        # seconds of fast sampling after start / plug / unplug
 MAX_AGENTS=6   # agent blocks before the rest collapse into "+N"
+# Yahoo symbols, left to right (nvda, eni.mi, eth-eur); ":LABEL" renames a
+# block. Quote an entry whose label has & or spaces: '^gspc:S&P 500'.
+QUOTES=(btc-usd mstr ant ^gspc:SP500)
+QUOTE_DIR="${XDG_RUNTIME_DIR:-/tmp}/swaybar-quotes"
+QUOTE_EVERY=120    # seconds between fetches of each quote
+QUOTE_STALE=600    # older than this -> shown dimmed, without the change
 
 C_BUSY="#d8a657"   # working
 C_WAIT="#ea6962"   # wants your input
@@ -35,7 +48,72 @@ trap 'rm -f "$PIDFILE"' EXIT
 nudged=0
 trap 'nudged=1' USR1   # interrupts the sleep below -> instant redraw
 replug=0
-trap 'replug=1' USR2   # a charger came or went -> resample right away
+trap 'replug=1' USR2   # charger came or went, or resume -> resample right away
+
+# Fetch one Yahoo Finance quote into QUOTE_DIR/<symbol> as
+# "<epoch>\t<BTC>\t<$62,828>\t<+0.6%>\t<pre|post|>", then ask the main loop
+# for a redraw. Run it in the background with stdout on /dev/null: stdout is
+# the bar. A failed fetch leaves the old file in place.
+#
+# In session: the regular price and its change. Outside it: fulldayPrice, the
+# latest pre/after-hours trade, against the last regular close, tagged "pre"
+# inside Yahoo's pre-market window and "post" otherwise -- so after hours,
+# overnight and weekends keep the last after-hours price. Crypto has no
+# pre/post (hasPrePostMarketData false); without that guard its "session",
+# which ends at 23:59 UTC, would earn it a "post" for a minute every night.
+fetch_quote() {
+  local q=$1 json row tmp
+  # Yahoo turns away requests without a browser-ish User-Agent.
+  json=$(curl -fsS -m 10 -A 'Mozilla/5.0' \
+    "https://query1.finance.yahoo.com/v8/finance/chart/${q^^}?interval=1d&range=1d" \
+    2>/dev/null) || return
+  # Label: the symbol, or for a crypto pair its coin ("BTC-USD" -> "BTC").
+  row=$(jq -r --arg q "${q^^}" '.chart.result[0].meta
+    | select(.regularMarketPrice != null)
+    | (.symbol // $q) as $sym
+    | (if .instrumentType == "CRYPTOCURRENCY" then $sym | split("-")[0]
+       else $sym end) as $label
+    | (if .instrumentType == "INDEX" then ""   # points, not money
+       else {USD: "$", EUR: "€", GBP: "£"}[.currency] // ((.currency // "") + " ")
+       end) as $cur
+    | (.currentTradingPeriod // {}) as $p | now as $t
+    | (if .hasPrePostMarketData != true or .fulldayPrice == null then ""
+       elif $p.regular and $t >= $p.regular.start and $t < $p.regular.end then ""
+       elif $p.pre and $t >= $p.pre.start and $t < $p.pre.end then "pre"
+       else "post" end) as $tag
+    | (if $tag == "" then
+         [.regularMarketPrice,
+          (.regularMarketChangePercent
+            // ((.regularMarketPrice / .chartPreviousClose - 1) * 100))]
+       else
+         [.fulldayPrice,
+          (.fulldayChangePercent
+            // ((.fulldayPrice / .regularMarketPrice - 1) * 100))]
+       end) as [$price, $chg]
+    | [$label, $price, $chg, $cur, (if $price >= 1000 then 0 else 2 end), $tag]
+    | @tsv' <<<"$json" 2>/dev/null)
+  [ -n "$row" ] || return
+  # fields: label, price, change %, currency symbol, decimals, session tag.
+  # Whole units from 1,000 up ($61,433), cents below ($86.13).
+  # C locale: LC_NUMERIC here is it_IT, which would print "-0,6%".
+  # Thousands grouped by hand, since %'d also depends on the locale.
+  row=$(LC_ALL=C awk -F'\t' '{
+    s = sprintf("%." $5 "f", $2); i = s; d = ""
+    if ((k = index(s, ".")) > 0) { i = substr(s, 1, k - 1); d = substr(s, k) }
+    g = ""
+    while (length(i) > 3) { g = "," substr(i, length(i) - 2) g; i = substr(i, 1, length(i) - 3) }
+    c = $3   # under 0.05% either way is "0.0%": no sign, no colour
+    ch = (c > -0.05 && c < 0.05) ? "0.0%" : sprintf("%+.1f%%", c)
+    printf "%s\t%s%s%s%s\t%s\t%s", $1, $4, i, g, d, ch, $6 }' <<<"$row")
+  mkdir -p "$QUOTE_DIR" || return
+  tmp=$(mktemp "$QUOTE_DIR/.$q.XXXXXX") || return
+  if printf '%(%s)T\t%s\n' -1 "$row" > "$tmp"; then
+    mv -f "$tmp" "$QUOTE_DIR/$q"
+    kill -USR1 "$main_pid" 2>/dev/null
+  else
+    rm -f "$tmp"
+  fi
+}
 
 # Consume click events on stdin. Never writes to stdout; asks the main loop
 # for a redraw by signalling it.
@@ -55,6 +133,10 @@ read_clicks() {
         setsid -f ghostty --class=local.mon --window-width=24 --window-height=6 \
           -e "$HOME/.local/bin/mon" \
           </dev/null >/dev/null 2>&1; }
+      continue
+    fi
+    if [ "$name" = quote ]; then
+      [ "$btn" = 1 ] && [ -n "$inst" ] && fetch_quote "$inst" </dev/null >/dev/null 2>&1 &
       continue
     fi
     [ "$name" = claude ] || continue
@@ -303,6 +385,23 @@ watch_power() {
 }
 command -v udevadm >/dev/null && watch_power </dev/null &
 
+# `sleep` stops counting while suspended, so after a resume the bar would keep
+# the old time until the nap ran out. logind's PrepareForSleep(false) marks the
+# resume. USR2, not USR1: a charge reading from before the suspend says
+# nothing about which way the current flows now.
+watch_sleep() {
+  local line
+  gdbus monitor --system --dest org.freedesktop.login1 \
+    --object-path /org/freedesktop/login1 2>/dev/null |
+    while IFS= read -r line; do
+      case $line in
+        *PrepareForSleep\ \(false*) kill -USR2 "$main_pid" 2>/dev/null || break ;;
+      esac
+    done
+}
+command -v gdbus >/dev/null && watch_sleep </dev/null &
+
+declare -A q_try=()   # last fetch attempt per quote, epoch
 prev_charge=""
 prev_status=""
 trend=""
@@ -387,7 +486,9 @@ while true; do
 
     pwr_str=""
     [ -n "$power" ] && pwr_str="$power "
-    right="$gpu$temp$fans$pwr_str$plus$cap"
+    # temp / fans / watts grouped as "[32° off 9.5W]"; fans is never empty
+    stats="$temp$fans$pwr_str"
+    right="$gpu[${stats% }]"
 
     last_sample=$now
     # Sample fast for a while after start or a charger change, so the counter
@@ -398,10 +499,17 @@ while true; do
   fi
 
   printf -v clock '%(%H:%M)T' -1
+  # battery and clock grouped as "[+62% 09:20]"; no battery -> just the clock
+  batclock="[${cap:+$plus$cap% }$clock]"
 
-  if [ -f "$MINIMAL_FLAG" ]; then
-    printf '%s[{"name":"sys","full_text":"%s %s%s","separator":false,"separator_block_width":12}]\n' \
-      "$sep" "$clock" "$plus" "$cap"
+  # standard | minimal | trader, written by ~/.local/bin/swaybar-mode, which
+  # nudges us with USR1. Missing or unknown -> standard.
+  mode=standard
+  [ -r "$MODE_FILE" ] && read -r mode < "$MODE_FILE"
+
+  if [ "$mode" = minimal ]; then
+    printf '%s[{"name":"sys","full_text":"%s","separator":false,"separator_block_width":12}]\n' \
+      "$sep" "$batclock"
   else
     if [ -f /etc/systemd/logind.conf.d/ignore-lid-switch.conf ]; then
       lid='{"full_text":"[ lid disabled ]","color":"'"$C_WAIT"'","separator":false,"separator_block_width":14},'
@@ -409,20 +517,68 @@ while true; do
       lid=""
     fi
 
-    printf '%s[%s%s{"name":"sys","full_text":"%s %s","separator":false,"separator_block_width":12}]\n' \
-      "$sep" "$(agent_blocks)" "$lid" "$clock" "$right"
+    # Trader mode only: elsewhere the list is empty, so nothing is fetched.
+    # Checked on every render, so the first wake after a resume refetches
+    # (the file's epoch is wall-clock). curl -m 10 < the 60 s retry gap, so
+    # two fetches from here never overlap.
+    quotes="" shown=()
+    [ "$mode" = trader ] && shown=("${QUOTES[@]}")
+    for e in "${shown[@]}"; do
+      q=${e%%:*}                      # "^gspc:SP500" -> symbol "^gspc" ...
+      q_name=""
+      [[ $e == *:* ]] && q_name=${e#*:}   # ... and label "SP500"
+      q_ts=0 q_lbl="" q_p="" q_c="" q_tag=""
+      [ -r "$QUOTE_DIR/$q" ] &&
+        IFS=$'\t' read -r q_ts q_lbl q_p q_c q_tag < "$QUOTE_DIR/$q"
+      q_lbl=${q_name:-${q_lbl:-${q^^}}}
+      q_lbl=${q_lbl//&/"&amp;"}       # pango markup: "S&P" would break the block
+      q_tag=${q_tag:+ $q_tag}   # " pre" / " post" after the change, or nothing
+      if [ $((now - ${q_ts:-0})) -ge "$QUOTE_EVERY" ] &&
+         [ $((now - ${q_try[$q]:-0})) -ge 60 ]; then
+        fetch_quote "$q" </dev/null >/dev/null 2>&1 &
+        q_try[$q]=$now
+      fi
+      [ -n "$q_p" ] || continue
+      if [ $((now - ${q_ts:-0})) -ge "$QUOTE_STALE" ]; then
+        printf -v q_blk '{"name":"quote","instance":"%s","full_text":"[%s %s%s]","color":"%s","markup":"pango","separator":false,"separator_block_width":14},' \
+          "$q" "$q_lbl" "$q_p" "$q_tag" "$C_IDLE"
+      else
+        # a rise in green; a fall or no change stays in the plain bar colour
+        case $q_c in
+          -*|0.0%) q_txt="[$q_lbl $q_p $q_c$q_tag]" ;;
+          *)       q_txt="[$q_lbl $q_p <span foreground='$C_DONE'>$q_c</span>$q_tag]" ;;
+        esac
+        printf -v q_blk '{"name":"quote","instance":"%s","full_text":"%s","markup":"pango","separator":false,"separator_block_width":14},' \
+          "$q" "$q_txt"
+      fi
+      quotes+=$q_blk
+    done
+
+    printf '%s[%s%s%s{"name":"sys","full_text":"%s %s","separator":false,"separator_block_width":12}]\n' \
+      "$sep" "$(agent_blocks)" "$lid" "$quotes" "$right" "$batclock"
   fi
   sep=","
 
   # A nudge that landed while rendering would otherwise wait out the sleep.
   [ "$nudged" = 1 ] || [ "$replug" = 1 ] && continue
 
-  printf -v t '%(%s)T' -1
+  # Wake for the next battery sample or the next minute, whichever comes
+  # first: the sample falls on whatever second the bar started at, and the
+  # clock must turn over on :00. EPOCHREALTIME follows LC_NUMERIC (a comma
+  # under it_IT), so strip either separator to get microseconds.
+  us=${EPOCHREALTIME//[.,]/}
+  t=$((us / 1000000))
   remain=$((last_sample + SAMPLE - t))
   [ "$remain" -lt 1 ] && remain=1
   [ "$remain" -gt "$SAMPLE" ] && remain=$SAMPLE
+  to_min=$((60000000 - us % 60000000))
+  if [ "$to_min" -lt $((remain * 1000000)) ]; then
+    printf -v nap '%d.%06d' $((to_min / 1000000)) $((to_min % 1000000))
+  else
+    nap=$remain
+  fi
 
-  sleep "$remain" &
+  sleep "$nap" &
   sp=$!
   wait "$sp" 2>/dev/null
   kill "$sp" 2>/dev/null

@@ -71,6 +71,8 @@
 - `pack_workspaces.py`: Custom script to organize Sway workspaces.
 - `smart_clipboard.sh`: Quick clipboard management via wl-clipboard and tofi.
 - `mon`: Minimal terminal monitor (CPU, temperature, RAM, swap, network, CPU and battery watts) with history graphs. Left click on the swaybar clock opens or closes it in a small floating window.
+- `swaybar-mode`: switches the swaybar between three modes, also from the Control Center's "Swaybar" row: `standard` (agents, stats, battery and clock), `minimal` (battery and clock) and `trader` (standard plus the quotes below). `toggle` cycles them; the choice is kept in `~/.config/swaybar-mode`.
+- Swaybar quotes, trader mode only: `[BTC $61,462 -3.9%] [MSTR $83.60 -2.9% pre] [ANT $86.29 -11.2% pre] [SP500 7,140 -0.5%]` left of the system stats, refreshed every 2 minutes from the Yahoo Finance chart API (no key). Stocks show the change since the previous close, crypto since 00:00 UTC; a crypto pair is labelled by its coin (`BTC-USD` -> `BTC`). Outside the regular session a stock shows its latest pre-market or after-hours price against the last close, tagged `pre`/`post`. Rises show in green. Left click refetches a quote. A quote is dimmed when its last good fetch is over 10 minutes old. Outside trader mode nothing is fetched. Indices show points, without a currency. The list is `QUOTES=(btc-usd mstr ant ^gspc:SP500)` at the top of `sway/status.sh`, as Yahoo symbols with an optional `:LABEL` (e.g. add `nvda`, `eni.mi`, `eth-eur`). Needs `curl` and `jq`.
 
 ## 🚀 Installation
 *(Assuming Arch Linux / Pacman-based distribution)*
