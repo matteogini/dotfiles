@@ -3,4 +3,5 @@ Description=RyzenAdj Power Limits (%iW)
 
 [Service]
 Type=oneshot
+# No delay here for instant changes when plugging/unplugging
 ExecStart=/usr/local/bin/setwatt %i

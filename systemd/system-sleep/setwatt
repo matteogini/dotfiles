@@ -1,5 +1,9 @@
 #!/bin/bash
-# Re-apply the appropriate wattage limit automatically upon waking up from sleep
+# Re-apply the appropriate wattage limit automatically upon waking up from sleep.
+# Hand off to setwatt-boot.service, which waits 15 s so ryzenadj doesn't talk to
+# the SMU while amdgpu is still resuming it (a concurrent SMU access hung the
+# iGPU on 2026-09-24). A backgrounded "sleep 15" here gets killed together with
+# systemd-suspend.service, so it never ran.
 if [ "$1" = "post" ]; then
-    /usr/local/bin/setwatt auto &
+    systemctl start --no-block setwatt-boot.service
 fi
