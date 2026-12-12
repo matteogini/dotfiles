@@ -36,6 +36,9 @@ exec rm -f $WOBSOCK && mkfifo $WOBSOCK && tail -f $WOBSOCK | wob -c ~/.config/wo
 # Enable Variable Refresh Rate (VRR) / Adaptive Sync for better battery life
 output * adaptive_sync on
 #
+# 4K TVs and monitors come up at 1x (too small): scale external screens on plug-in
+exec ~/.config/sway/autoscale_outputs.sh
+#
 # Default wallpaper (more resolutions are available in /usr/share/backgrounds/sway/)
 output * bg "/home/matteo/.config/sway/wallpaper/La_valorosa_Temeraire.jpg" fit #000000
 #
