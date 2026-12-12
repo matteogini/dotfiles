@@ -136,14 +136,15 @@ if [ -f "$HOME/.config/notify.env" ]; then
 fi
 
 # Always send local desktop notification
-notify-send "$TITLE" "$MESSAGE" 2>/dev/null || true
+# timeout caps the D-Bus wait: a hung mako otherwise blocks callers (Stop hook) for 75 s
+timeout 3 notify-send "$TITLE" "$MESSAGE" </dev/null >/dev/null 2>&1 || true
 
 if [ -n "$NTFY_ENDPOINT" ]; then
     # Also try sending to ntfy in the background
     curl -4 -s --connect-timeout 5 -m 10 --fail \
       -H "Title: $TITLE" \
       -d "$MESSAGE" \
-      "$NTFY_ENDPOINT" > /dev/null &
+      "$NTFY_ENDPOINT" </dev/null >/dev/null 2>&1 &
 fi
 
 exit 0
